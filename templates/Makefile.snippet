@@ -1,0 +1,31 @@
+# Targets de build/deploy con Docker. Añadirlos al .PHONY del Makefile.
+
+PROD_COMPOSE ?= docker-compose.prod.yml
+IMAGE ?= <project>
+PLATFORMS ?= linux/amd64,linux/arm64
+
+docker-up:
+	docker compose up --build
+
+docker-rebuild:
+	docker compose up --build -d
+
+# Fuerza BuildKit + la ruta de build del docker-cli para que los cache mounts
+# funcionen incluso en hosts donde compose v1 / el builder legacy tomarían el
+# control. En `docker compose` v2 BuildKit ya es el default y estas env vars
+# sobran, pero no molestan.
+prod-up-buildkit:
+	DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -f $(PROD_COMPOSE) up --build -d
+
+# Build de una sola arquitectura, queda en el daemon local.
+docker-build-arm:
+	docker build --platform linux/arm64 -t $(IMAGE):arm64 .
+
+# Multi-arch: buildx no puede cargar un manifest list en el daemon local, por eso
+# --push (o --output=type=oci) es obligatorio aquí.
+docker-buildx-push:
+	docker buildx build --platform $(PLATFORMS) --push -t $(IMAGE):latest .
+
+# Prueba que el Dockerfile de Railway sigue construyendo (sin cache mounts).
+docker-build-railway:
+	docker build -f Dockerfile.railway -t $(IMAGE):railway .
