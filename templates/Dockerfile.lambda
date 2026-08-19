@@ -16,6 +16,8 @@
 #     no necesita QEMU.
 # El rpm es DISTINTO por arquitectura: el de x86_64 en una imagen arm64 deja la
 # extensión muerta (falla en silencio, sin métricas en CloudWatch).
+# El rpm trae DOS cosas: el binario en /opt/extensions y su config en
+# /opt/cloudwatch. Hay que copiar las dos (ver etapa 3).
 FROM --platform=$BUILDPLATFORM public.ecr.aws/amazonlinux/amazonlinux:2 AS insights
 ARG TARGETARCH
 RUN set -eux; \
@@ -28,7 +30,8 @@ RUN set -eux; \
     curl -fsSL "$URL" -o /tmp/insights.rpm; \
     mkdir -p /insights; \
     cd /insights && rpm2cpio /tmp/insights.rpm | cpio -idm; \
-    test -d /insights/opt/extensions
+    test -x /insights/opt/extensions/cloudwatch_lambda_agent; \
+    test -f /insights/opt/cloudwatch/cloudwatch_lambda_agent.toml
 
 # =============================================================================
 # 2. BUILD
@@ -61,7 +64,11 @@ RUN --mount=type=cache,id=<project>-gomod,target=/go/pkg/mod,sharing=locked \
 # arm64 desde un host amd64 sin emulación.
 FROM public.ecr.aws/lambda/provided:al2
 
-COPY --from=insights /insights/opt/extensions /opt/extensions
+# TODO /opt, no solo /opt/extensions: el agente lee su config en
+# /opt/cloudwatch/cloudwatch_lambda_agent.toml y sin ella hace panic al iniciar
+# ("Failed to initialize settings"), lo que marca CADA invocación como
+# Extension.Crash aunque el handler termine bien.
+COPY --from=insights /insights/opt /opt
 COPY --from=builder /out/bootstrap ${LAMBDA_TASK_ROOT}/bootstrap
 
 # El runtime `provided` espera un ejecutable llamado `bootstrap` en

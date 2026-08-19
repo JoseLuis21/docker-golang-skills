@@ -146,7 +146,7 @@ ENTRYPOINT ["/var/task/bootstrap"]
 ### Extensiones (Lambda Insights)
 
 **Las Lambdas de contenedor no admiten layers**, así que la extensión se hornea
-en la imagen. Dos trampas:
+en la imagen. Tres trampas:
 
 1. **El rpm es distinto por arquitectura.** Un Dockerfile que dejó de ser amd64
    se lleva el rpm x86_64 puesto y la extensión queda muerta *en silencio*: la
@@ -155,16 +155,48 @@ en la imagen. Dos trampas:
    - arm64: `https://lambda-insights-extension-arm64.s3.ap-northeast-1.amazonaws.com/amazon_linux/lambda-insights-extension-arm64.rpm`
 2. **Se EXTRAE, no se instala.** `rpm -U` valida la arquitectura del host y
    rechaza el paquete arm64 en un runner amd64; y si lo pones en la etapa final,
-   rompes la regla del "sin RUN". Etapa aparte en `$BUILDPLATFORM`:
+   rompes la regla del "sin RUN". Etapa aparte en `$BUILDPLATFORM`.
+3. **Se copia TODO `/opt`, no solo `/opt/extensions`.** El rpm trae el binario
+   *y* su configuración, en dos árboles distintos:
+
+   ```
+   ./opt/extensions/cloudwatch_lambda_agent        # binario (Rust)
+   ./opt/cloudwatch/cloudwatch_lambda_agent.toml   # su config
+   ./opt/cloudwatch/manifest.json
+   ```
+
+   Copiando solo `extensions`, el agente arranca sin config y hace panic:
+
+   ```
+   panicked at src/settings.rs:19:57: Failed to initialize settings.:
+     configuration file "/opt/cloudwatch/cloudwatch_lambda_agent" not found
+   INIT_REPORT ... Status: error   Error Type: Extension.Crash
+   ```
+
+   Y esto **no es cosmético**: una extensión que crashea marca la invocación
+   entera como `Status: error`, aunque el handler haya corrido bien (verás
+   `START`/`END` limpios y un `REPORT` en error). Es el fallo más confuso de
+   toda esta sección, porque el stack trace apunta a Rust y el código es Go.
 
 ```dockerfile
 FROM --platform=$BUILDPLATFORM public.ecr.aws/amazonlinux/amazonlinux:2 AS insights
 ARG TARGETARCH
 RUN yum install -y -q cpio && curl -fsSL "$URL_SEGUN_TARGETARCH" -o /tmp/i.rpm && \
-    mkdir -p /insights && cd /insights && rpm2cpio /tmp/i.rpm | cpio -idm
+    mkdir -p /insights && cd /insights && rpm2cpio /tmp/i.rpm | cpio -idm && \
+    test -x /insights/opt/extensions/cloudwatch_lambda_agent && \
+    test -f /insights/opt/cloudwatch/cloudwatch_lambda_agent.toml
 # y en la final:
-COPY --from=insights /insights/opt/extensions /opt/extensions
+COPY --from=insights /insights/opt /opt
 ```
+
+Los dos `test` valen su peso: sin ellos el build pasa verde y el error sale en
+producción, una invocación después.
+
+**Lado AWS**: el rol de ejecución necesita la policy gestionada
+`CloudWatchLambdaInsightsExecutionRolePolicy`. Sin ella la extensión ya no
+crashea, pero no puede publicar y las métricas no aparecen. Y si la función no
+necesita Insights (un cron que corre en milisegundos, p. ej.), lo más sano es
+borrar la etapa entera: es ~5 MB de binario y un proceso extra por cold start.
 
 ## Cache en GitHub Actions — la parte que engaña
 
@@ -218,12 +250,17 @@ Para una Lambda:
 docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
   --load -f Dockerfile.lambda -t <img>:local .
 docker image inspect <img>:local --format '{{.Architecture}}'   # -> arm64
-docker run --rm --entrypoint /bin/sh <img>:local -c 'ls /opt/extensions'
+docker run --rm --entrypoint /bin/sh <img>:local \
+  -c 'ls /opt/extensions /opt/cloudwatch'   # binario Y config, si usas Insights
 # Invocación local con el RIE que ya trae la imagen base:
 docker run --rm -p 9000:8080 --entrypoint /usr/local/bin/aws-lambda-rie \
   <img>:local /var/task/bootstrap
 curl -XPOST "http://localhost:9000/2015-03-31/functions/function/invocations" -d '{}'
 ```
+
+Tras el primer deploy, mira los logs de CloudWatch aunque la invocación
+"funcione": un `Extension.Crash` deja el `REPORT` en `Status: error` sin tocar
+la salida del handler, así que no se nota desde el lado de la aplicación.
 
 Reporta el tiempo del segundo build medido de verdad. Si el Dockerfile de Railway
 no se pudo probar por falta de contexto, dilo explícitamente. Si no había daemon
