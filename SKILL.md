@@ -1,13 +1,17 @@
 ---
 name: docker-golang-skills
-description: Configura el build de Docker de un servicio (Go por defecto) con cache de BuildKit y soporte multiplataforma amd64/arm64, de forma que el mismo repo sirva para local/docker-compose, GitHub Actions y Railway. Úsala cuando pidan dockerizar un proyecto, acelerar un `docker build` lento, cachear dependencias/compilación, publicar la imagen desde GitHub Actions (GHCR), desplegar en Railway, o compilar para ARM / Apple Silicon (platform, TARGETARCH, buildx).
+description: Configura el build de Docker de un servicio o de una AWS Lambda de contenedor (Go por defecto) con cache de BuildKit y soporte multiplataforma amd64/arm64, de forma que el mismo repo sirva para local/docker-compose, GitHub Actions, Railway y ECR. Úsala cuando pidan dockerizar un proyecto, acelerar un `docker build` lento, cachear dependencias/compilación, publicar la imagen desde GitHub Actions (GHCR o ECR), desplegar en Railway, empaquetar una Lambda como imagen (provided.al2, bootstrap, Lambda Insights, Graviton), o compilar para ARM / Apple Silicon (platform, TARGETARCH, buildx).
 ---
 
-# Docker build con cache + multiplataforma (local / GitHub Actions / Railway)
+# Docker build con cache + multiplataforma (local / GitHub Actions / Railway / Lambda)
 
 Patrón probado en `integrafacturacion-backend`: build en dos etapas, cache mounts de
 BuildKit, cross-compilación por arquitectura y un Dockerfile aparte para Railway.
 Objetivo: un cambio incremental recompila en segundos en vez de ~155s.
+
+La variante para **AWS Lambda como imagen de contenedor** (probada en
+`bicom-ms-stock-closing-lambda-cron`) reusa el mismo esqueleto y cambia la etapa
+final: ver *AWS Lambda*.
 
 ## Piezas
 
@@ -18,6 +22,8 @@ Objetivo: un cambio incremental recompila en segundos en vez de ~155s.
 | `railway.json`                 | apunta Railway a `Dockerfile.railway`          | —                                |
 | `.github/workflows/docker.yml` | build multi-arch + push a GHCR con cache `gha` | Sí (capas)                       |
 | `.dockerignore`                | evita invalidar capas y engordar el contexto   | —                                |
+| `Dockerfile.lambda`            | AWS Lambda como imagen de contenedor           | Sí                               |
+| `.github/workflows/deploy.yml` | build 1 arch + push a ECR + update de Lambda   | Sí (capas)                       |
 
 Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
 `<project>` por un slug del repo (los `id` de cache deben ser únicos por proyecto).
@@ -27,22 +33,29 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
 1. **Detecta el estado actual**: ¿ya hay `Dockerfile`, `railway.json`, workflows?
    Lee lo que exista antes de escribir; conserva puerto expuesto, `CMD`, versión
    de imagen base y paquetes del sistema que ya use el proyecto.
-2. **Escribe el `Dockerfile`** desde `templates/Dockerfile`. Ajusta:
+2. **Escribe el `Dockerfile`** desde `templates/Dockerfile` (si el artefacto es
+   una Lambda, salta al paso 3). Ajusta:
    - versión de Go / imagen base (mantén la que ya usa el repo),
    - los `COPY` de código (`cmd`, `internal`, …) — copiar solo lo necesario, y
      **siempre después** de `go.mod go.sum` + `go mod download`,
    - `id=` de los cache mounts → `<project>-gomod`, `<project>-gobuild`,
    - `EXPOSE` y `CMD`.
-3. **Escribe `Dockerfile.railway`** (`templates/Dockerfile.railway`): idéntico pero
+3. **Si el artefacto es una Lambda**, usa `templates/Dockerfile.lambda` en vez del
+   Dockerfile de servicio y salta los pasos de Railway. Lee la sección
+   *AWS Lambda* antes de escribirlo: la imagen final cambia y hay tres errores
+   que no perdonan (rpm de la arquitectura equivocada, `RUN` en la etapa final,
+   attestations de buildx).
+4. **Escribe `Dockerfile.railway`** (`templates/Dockerfile.railway`): idéntico pero
    **sin** `--mount=type=cache` y **sin** `COPY .env`.
-4. **Escribe `railway.json`** (`templates/railway.json`) con
+5. **Escribe `railway.json`** (`templates/railway.json`) con
    `build.dockerfilePath = "Dockerfile.railway"`.
-5. **Escribe el workflow** (`templates/docker.yml` → `.github/workflows/docker.yml`)
-   si el repo publica imagen. Si no publica, omítelo y dilo.
-6. **Revisa `.dockerignore`** (`templates/dockerignore`): sin él, cualquier archivo
+6. **Escribe el workflow**: `templates/docker.yml` (GHCR) para servicios,
+   `templates/lambda-deploy.yml` (ECR + `update-function-code`) para Lambdas.
+   Si el repo no publica imagen, omítelo y dilo.
+7. **Revisa `.dockerignore`** (`templates/dockerignore`): sin él, cualquier archivo
    tocado invalida el `COPY` y tira el cache de capas.
-7. **Añade targets al Makefile** si el repo tiene uno (`templates/Makefile.snippet`).
-8. **Verifica** (ver abajo) y reporta tiempos reales, no estimados.
+8. **Añade targets al Makefile** si el repo tiene uno (`templates/Makefile.snippet`).
+9. **Verifica** (ver abajo) y reporta tiempos reales, no estimados.
 
 ## Reglas que no se negocian
 
@@ -59,7 +72,8 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
   viejos, `DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1`.
 - **La imagen final es `alpine` + binario estático** (`CGO_ENABLED=0`), con
   `ca-certificates` y `tzdata` instalados: sin ellos fallan TLS y las zonas
-  horarias en runtime.
+  horarias en runtime. Excepción: en una Lambda la base la pone AWS y la etapa
+  final no instala nada — ver *AWS Lambda*.
 
 ## Plataforma / ARM
 
@@ -82,6 +96,75 @@ RUN ... GOOS=$TARGETOS GOARCH=$TARGETARCH go build ...
 - Un solo arch: `docker build --platform linux/arm64 .`
   Multi-arch (requiere push, no queda en el daemon local):
   `docker buildx build --platform linux/amd64,linux/arm64 --push -t <img> .`
+
+## AWS Lambda (imagen de contenedor)
+
+Mismo esquema de dos etapas, pero la imagen final es la base de Lambda y hay
+reglas propias. Plantillas: `templates/Dockerfile.lambda` y
+`templates/lambda-deploy.yml`.
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+ARG TARGETOS TARGETARCH
+RUN ... GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/bootstrap ./cmd/<lambda>
+
+FROM public.ecr.aws/lambda/provided:al2          # sin --platform
+COPY --from=builder /out/bootstrap ${LAMBDA_TASK_ROOT}/bootstrap
+ENTRYPOINT ["/var/task/bootstrap"]
+```
+
+- **El binario se llama `bootstrap` y vive en `${LAMBDA_TASK_ROOT}` (`/var/task`)**:
+  es lo que espera el runtime `provided`. `ENTRYPOINT` en exec form **no expande
+  variables**, así que la ruta va literal.
+- **La etapa final no puede tener ningún `RUN`.** Es lo que permite construir una
+  imagen arm64 desde un runner amd64: solo se copian archivos, nada del target se
+  ejecuta, no hace falta QEMU. Cualquier `RUN` ahí obliga a emular y el build se
+  desploma (o revienta).
+- **Una Lambda tiene UNA arquitectura: no publiques multi-arch.** Un manifest
+  list solo agrega peso. Elige `arm64` (Graviton: más barato) o `amd64` y punto.
+- **`--provenance=false --sbom=false` al hacer push.** Los manifests OCI con
+  attestations que buildx adjunta por defecto los rechaza Lambda al desplegar:
+  *"The image manifest, config or layer media type ... is not supported"*.
+- **Despliega por tag SHA**, no por `:latest`, y encadena
+  `aws lambda update-function-code --image-uri ... --architectures arm64` +
+  `aws lambda wait function-updated`. Sin el wait, cualquier
+  `update-function-configuration` posterior falla con `ResourceConflictException`.
+  `--architectures` en `update-function-code` es lo que migra la función de
+  x86_64 a Graviton; sin esa bandera la función sigue en la arquitectura vieja y
+  la imagen nueva no arranca.
+- **Sin `apk add tzdata` que valga**: en la etapa final no instalas nada. Si el
+  código usa `time.LoadLocation`, empotra la base con `import _ "time/tzdata"`
+  (~450 KB) y deja de depender de lo que traiga la imagen.
+- **Si renombras el binario en un repo existente, revisa el override**:
+  `aws lambda get-function-configuration --query ImageConfigResponse`. Si trae un
+  `EntryPoint` apuntando al nombre viejo, el deploy arranca un ejecutable que ya
+  no existe.
+- `provided:al2023` es más chica y arranca antes, pero el rpm de Lambda Insights
+  publicado es para AL2. Proponla como cambio aparte, no la mezcles con la
+  migración a ARM.
+
+### Extensiones (Lambda Insights)
+
+**Las Lambdas de contenedor no admiten layers**, así que la extensión se hornea
+en la imagen. Dos trampas:
+
+1. **El rpm es distinto por arquitectura.** Un Dockerfile que dejó de ser amd64
+   se lleva el rpm x86_64 puesto y la extensión queda muerta *en silencio*: la
+   función corre, pero no hay métricas en CloudWatch.
+   - x86_64: `https://lambda-insights-extension.s3-ap-northeast-1.amazonaws.com/amazon_linux/lambda-insights-extension.rpm`
+   - arm64: `https://lambda-insights-extension-arm64.s3.ap-northeast-1.amazonaws.com/amazon_linux/lambda-insights-extension-arm64.rpm`
+2. **Se EXTRAE, no se instala.** `rpm -U` valida la arquitectura del host y
+   rechaza el paquete arm64 en un runner amd64; y si lo pones en la etapa final,
+   rompes la regla del "sin RUN". Etapa aparte en `$BUILDPLATFORM`:
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM public.ecr.aws/amazonlinux/amazonlinux:2 AS insights
+ARG TARGETARCH
+RUN yum install -y -q cpio && curl -fsSL "$URL_SEGUN_TARGETARCH" -o /tmp/i.rpm && \
+    mkdir -p /insights && cd /insights && rpm2cpio /tmp/i.rpm | cpio -idm
+# y en la final:
+COPY --from=insights /insights/opt/extensions /opt/extensions
+```
 
 ## Cache en GitHub Actions — la parte que engaña
 
@@ -129,5 +212,20 @@ docker image inspect <img>:arm --format '{{.Architecture}}'    # -> arm64
 docker run --rm <img>:test <cmd de health o --version>
 ```
 
+Para una Lambda:
+
+```bash
+docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
+  --load -f Dockerfile.lambda -t <img>:local .
+docker image inspect <img>:local --format '{{.Architecture}}'   # -> arm64
+docker run --rm --entrypoint /bin/sh <img>:local -c 'ls /opt/extensions'
+# Invocación local con el RIE que ya trae la imagen base:
+docker run --rm -p 9000:8080 --entrypoint /usr/local/bin/aws-lambda-rie \
+  <img>:local /var/task/bootstrap
+curl -XPOST "http://localhost:9000/2015-03-31/functions/function/invocations" -d '{}'
+```
+
 Reporta el tiempo del segundo build medido de verdad. Si el Dockerfile de Railway
-no se pudo probar por falta de contexto, dilo explícitamente.
+no se pudo probar por falta de contexto, dilo explícitamente. Si no había daemon
+de Docker para verificar la arquitectura de la imagen, dilo: `Architecture:
+amd64` en una función arm64 es un deploy que falla en producción, no un detalle.

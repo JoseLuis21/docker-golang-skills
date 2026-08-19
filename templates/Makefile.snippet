@@ -29,3 +29,28 @@ docker-buildx-push:
 # Prueba que el Dockerfile de Railway sigue construyendo (sin cache mounts).
 docker-build-railway:
 	docker build -f Dockerfile.railway -t $(IMAGE):railway .
+
+# --- Lambda (imagen de contenedor) -------------------------------------------
+LAMBDA_IMAGE ?= <project>
+LAMBDA_PLATFORM ?= linux/arm64
+
+# --provenance/--sbom en false: los manifests con attestations los rechaza
+# Lambda. --load para que la imagen quede en el daemon y se pueda inspeccionar.
+lambda-build:
+	docker buildx build --platform $(LAMBDA_PLATFORM) \
+		--provenance=false --sbom=false --load \
+		-f Dockerfile.lambda -t $(LAMBDA_IMAGE):local .
+
+# Comprueba que la arquitectura de la imagen es la pedida y que la extensión
+# quedó dentro. Un `Architecture: amd64` aquí = la Lambda arm64 no arranca.
+lambda-verify: lambda-build
+	@docker image inspect $(LAMBDA_IMAGE):local --format 'imagen: {{.Architecture}}'
+	@docker run --rm --entrypoint /bin/sh $(LAMBDA_IMAGE):local -c 'ls /opt/extensions'
+
+# Invocación local con el Runtime Interface Emulator que ya trae la imagen base.
+# Hace falta pasar el entrypoint porque el Dockerfile lo sobrescribe.
+lambda-run:
+	docker run --rm -p 9000:8080 \
+		--entrypoint /usr/local/bin/aws-lambda-rie \
+		$(LAMBDA_IMAGE):local /var/task/bootstrap
+	# curl -XPOST "http://localhost:9000/2015-03-31/functions/function/invocations" -d '{}'
