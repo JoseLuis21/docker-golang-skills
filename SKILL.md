@@ -74,6 +74,38 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
   `ca-certificates` y `tzdata` instalados: sin ellos fallan TLS y las zonas
   horarias en runtime. Excepción: en una Lambda la base la pone AWS y la etapa
   final no instala nada — ver *AWS Lambda*.
+- **La imagen no corre como root.** `addgroup -S app && adduser -S -G app app` y
+  un `USER app` antes del `CMD`. Cuesta una línea y limita el daño si alguien
+  consigue ejecutar algo dentro del contenedor. Si un repo no lo tiene, añádelo.
+  Excepción: la Lambda, donde el runtime ya decide bajo qué usuario corre.
+
+## Usuario sin privilegios y puertos bajos
+
+El `USER app` choca con una cosa: **un proceso sin privilegios no puede escuchar
+en puertos menores a 1024**. Si el binario escucha en 3000 u 8080, no hay
+problema. Si el despliegue obliga al 80 —típico cuando la task definition de ECS
+o el target group ya lo tienen fijado y cambiarlo implica tocar infra—, hay dos
+salidas:
+
+```dockerfile
+# a) darle la capacidad justa al binario (no es root, solo puede abrir el puerto)
+RUN apk add --no-cache ca-certificates tzdata libcap \
+    && addgroup -S app && adduser -S -G app app
+COPY --from=builder /out/api /app/api
+RUN setcap 'cap_net_bind_service=+ep' /app/api
+USER app
+```
+
+```
+# b) mover la app a 8080 y ajustar el port mapping del despliegue.
+#    Más limpio, pero toca infraestructura.
+```
+
+La opción (a) tiene un costo escondido que conviene decir en voz alta: mete un
+`RUN` del target en la etapa final y por lo tanto **obliga a QEMU** al construir
+multi-arch. Ver la sección siguiente.
+
+El `setcap` va **antes** del `USER`, porque necesita privilegios para aplicarse.
 
 ## Plataforma / ARM
 
@@ -86,8 +118,19 @@ RUN ... GOOS=$TARGETOS GOARCH=$TARGETARCH go build ...
 - `--platform=$BUILDPLATFORM` hace que el builder corra **nativo** (arm64 en un
   Mac M-series, amd64 en el runner) y Go cross-compile al target. Sin eso, buildx
   emula el builder con QEMU y el build se vuelve lentísimo.
-- Por eso **no hace falta `docker/setup-qemu-action`** con Go: no se ejecuta nada
-  de la arquitectura ajena durante el build.
+- **`docker/setup-qemu-action` hace falta solo si la etapa final tiene `RUN`.**
+  Con Go, la compilación ya es nativa gracias al `$BUILDPLATFORM`, así que si la
+  etapa final solo copia archivos no se ejecuta nada de la arquitectura ajena y
+  QEMU sobra. Pero en cuanto la final lleva `apk add`, `adduser` o `setcap` —o
+  sea, casi siempre que la imagen no corre como root— esos comandos son binarios
+  del target y sí necesitan emulación.
+
+  No es motivo para volver a root: son operaciones de segundos, mientras que lo
+  caro era compilar Go y eso sigue siendo nativo. Simplemente **deja
+  `setup-qemu-action` en el workflow y no te sorprendas**. Si algún día quieres
+  quitarlo del todo, la vía es una etapa final que solo copie: puerto >= 1024
+  para no necesitar `setcap`, y el usuario creado escribiendo `/etc/passwd` con
+  un `COPY` en vez de `adduser`.
 - La etapa final **no lleva `--platform`**: hereda `TARGETPLATFORM` y sale la
   imagen correcta. Solo pon `--platform=linux/amd64` explícito ahí si quieres
   forzar una imagen amd64 desde un Mac ARM (p. ej. el servidor de prod es Intel).
@@ -242,6 +285,7 @@ docker build -f Dockerfile.railway -t <img>:railway .          # Railway no pued
 docker buildx build --platform linux/arm64 -t <img>:arm .      # cross-compile
 docker image inspect <img>:arm --format '{{.Architecture}}'    # -> arm64
 docker run --rm <img>:test <cmd de health o --version>
+docker run --rm --entrypoint sh <img>:test -c 'id'             # NO debe decir uid=0(root)
 ```
 
 Para una Lambda:

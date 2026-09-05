@@ -42,13 +42,24 @@ FROM alpine:3.22
 WORKDIR /app
 
 # ca-certificates: TLS hacia APIs externas. tzdata: fechas en hora local.
-RUN apk add --no-cache ca-certificates tzdata
+# El usuario `app` evita correr como root: si alguien logra ejecutar algo dentro
+# del contenedor, no lo hace con todos los permisos.
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S app && adduser -S -G app app
 
 COPY --from=builder /out/api /app/api
 
 # Nada de `COPY .env`: sería un secreto horneado en la imagen y rompería el build
 # en CI y en Railway, donde ese archivo no existe. Las variables entran por
 # `env_file:` en compose, por el dashboard en Railway y por secrets en CI.
+
+# Puerto >= 1024 para poder escuchar sin privilegios. Si el despliegue obliga a
+# usar el 80 (p. ej. una task definition que ya lo tiene fijado), hay que añadir
+# `libcap` al apk de arriba y darle la capacidad al binario ANTES del USER:
+#   RUN setcap 'cap_net_bind_service=+ep' /app/api
+# Ojo: eso mete un RUN del target en la etapa final y obliga a QEMU al construir
+# multi-arch. Ver "Plataforma / ARM" en SKILL.md.
+USER app
 
 EXPOSE 3000
 
