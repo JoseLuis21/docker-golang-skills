@@ -1,0 +1,118 @@
+# Copiar a .github/workflows/deploy.yml
+#
+# Build de UNA arquitectura + push a ECR + deploy en ECS (Fargate).
+#
+# Un solo workflow para las dos ramas: cada una corre en su GitHub Environment
+# (`development` / `production`), que define las variables de abajo. Así no hay
+# dos archivos copiados que se desalinean con el tiempo.
+#
+# Variables por Environment (Settings → Environments → <env> → Variables):
+#   AWS_REGION, ECR_REPOSITORY, ECS_CLUSTER, ECS_SERVICE, ECS_TASK_DEFINITION,
+#   CONTAINER_NAME
+# Secrets (repo u organización):
+#   AWS_ACCESS_KEY, AWS_SECRET_ACCESS_KEY, SLACK_CHANNEL_BICOM
+#
+# Las variables de runtime de la app (DB, AUTH_SECRET, AUTH_URL, ...) NO
+# pasan por el build: van en la task definition (`secrets` con valueFrom de
+# Secrets Manager). Nada de generar un .env y hornearlo en la imagen.
+name: deploy
+
+on:
+  push:
+    branches: [development, production]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # amd64 coincide con las task definitions X86_64 del equipo. Para Graviton
+  # (arm64, más barato) cambia esto Y el runtimePlatform de la task definition.
+  ARCH: amd64
+  SLACK_WEBHOOK_URL: ${{ secrets.SLACK_CHANNEL_BICOM }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy AWS
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Notify start
+        uses: act10ns/slack@v2
+        with:
+          channel: "#github-actions-bicom-oficial"
+          status: starting
+          message: Starting deploy <project> (${{ github.ref_name }})
+        if: always()
+
+      # La etapa `sharp` del Dockerfile es un RUN de la arquitectura destino: solo
+      # si el destino no es el del runner (amd64) hace falta emular.
+      - uses: docker/setup-qemu-action@v3
+        if: env.ARCH != 'amd64'
+        with:
+          platforms: linux/${{ env.ARCH }}
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Esta action ya deja el docker login hecho: no repitas
+      # `aws ecr get-login-password | docker login` después.
+      - id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push
+        id: build-image
+        env:
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
+        run: |
+          # El tag de la rama es solo un alias legible; el deploy usa el SHA, así
+          # el rollback es apuntar a un tag anterior en vez de reconstruir.
+          # Cache `gha` separado por rama para que development no pise a production.
+          docker buildx build \
+            --platform "linux/${ARCH}" \
+            --provenance=false --sbom=false \
+            --cache-from "type=gha,scope=${GITHUB_REF_NAME}" \
+            --cache-to "type=gha,mode=max,scope=${GITHUB_REF_NAME}" \
+            -t "$IMAGE_URI:${GITHUB_SHA}" \
+            -t "$IMAGE_URI:${GITHUB_REF_NAME}" \
+            --push .
+          echo "image=$IMAGE_URI:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "${{ vars.ECS_TASK_DEFINITION }}" \
+            --query taskDefinition > task-definition.json
+
+      - id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ steps.build-image.outputs.image }}
+
+      - uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ vars.ECS_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Notify finish
+        uses: act10ns/slack@v2
+        with:
+          status: ${{ job.status }}
+          steps: ${{ toJson(steps) }}
+          channel: "#workflows"
+        if: always()

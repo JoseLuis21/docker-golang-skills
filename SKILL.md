@@ -1,6 +1,6 @@
 ---
 name: docker-golang-skills
-description: Configura el build de Docker de un servicio o de una AWS Lambda de contenedor (Go por defecto) con cache de BuildKit y soporte multiplataforma amd64/arm64, de forma que el mismo repo sirva para local/docker-compose, GitHub Actions, Railway y ECR. Úsala cuando pidan dockerizar un proyecto, acelerar un `docker build` lento, cachear dependencias/compilación, publicar la imagen desde GitHub Actions (GHCR o ECR), desplegar en Railway, empaquetar una Lambda como imagen (provided.al2, bootstrap, Lambda Insights, Graviton), o compilar para ARM / Apple Silicon (platform, TARGETARCH, buildx).
+description: Configura el build de Docker de un servicio, de una app Next.js (standalone, pnpm, sharp) o de una AWS Lambda de contenedor (Go por defecto) con cache de BuildKit y soporte multiplataforma amd64/arm64, de forma que el mismo repo sirva para local/docker-compose, GitHub Actions, Railway y ECR. Úsala cuando pidan dockerizar un proyecto, acelerar un `docker build` lento, cachear dependencias/compilación, publicar la imagen desde GitHub Actions (GHCR o ECR), desplegar en ECS/Fargate o en Railway, dockerizar un Next.js, empaquetar una Lambda como imagen (provided.al2, bootstrap, Lambda Insights, Graviton), o compilar para ARM / Apple Silicon (platform, TARGETARCH, buildx).
 ---
 
 # Docker build con cache + multiplataforma (local / GitHub Actions / Railway / Lambda)
@@ -13,6 +13,10 @@ La variante para **AWS Lambda como imagen de contenedor** (probada en
 `bicom-ms-stock-closing-lambda-cron`) reusa el mismo esqueleto y cambia la etapa
 final: ver *AWS Lambda*.
 
+La variante **Next.js** (probada en `bicom-tower-control-comercial`) usa el mismo
+esqueleto con `output: "standalone"` y una etapa extra para `sharp`: ver
+*Next.js*. El deploy a **ECS** (ECR + task definition) está en *ECS / Fargate*.
+
 ## Piezas
 
 | Archivo                        | Para qué                                       | Cache mounts                     |
@@ -24,6 +28,9 @@ final: ver *AWS Lambda*.
 | `.dockerignore`                | evita invalidar capas y engordar el contexto   | —                                |
 | `Dockerfile.lambda`            | AWS Lambda como imagen de contenedor           | Sí                               |
 | `.github/workflows/deploy.yml` | build 1 arch + push a ECR + update de Lambda   | Sí (capas)                       |
+| `Dockerfile.nextjs`            | Next.js standalone (pnpm), local/CI/ECS        | Sí (pnpm store, `.next/cache`)   |
+| `dockerignore.nextjs`          | `.dockerignore` para Next.js                   | —                                |
+| `ecs-deploy.yml`               | build 1 arch + push a ECR + deploy en ECS      | Sí (capas, scope por rama)       |
 
 Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
 `<project>` por un slug del repo (los `id` de cache deben ser únicos por proyecto).
@@ -40,6 +47,8 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
      **siempre después** de `go.mod go.sum` + `go mod download`,
    - `id=` de los cache mounts → `<project>-gomod`, `<project>-gobuild`,
    - `EXPOSE` y `CMD`.
+   Si es **Next.js**, usa `templates/Dockerfile.nextjs` y lee la sección
+   *Next.js*: el builder puede correr nativo, pero `sharp` no.
 3. **Si el artefacto es una Lambda**, usa `templates/Dockerfile.lambda` en vez del
    Dockerfile de servicio y salta los pasos de Railway. Lee la sección
    *AWS Lambda* antes de escribirlo: la imagen final cambia y hay tres errores
@@ -50,7 +59,8 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
 5. **Escribe `railway.json`** (`templates/railway.json`) con
    `build.dockerfilePath = "Dockerfile.railway"`.
 6. **Escribe el workflow**: `templates/docker.yml` (GHCR) para servicios,
-   `templates/lambda-deploy.yml` (ECR + `update-function-code`) para Lambdas.
+   `templates/lambda-deploy.yml` (ECR + `update-function-code`) para Lambdas,
+   `templates/ecs-deploy.yml` (ECR + task definition) para servicios en ECS.
    Si el repo no publica imagen, omítelo y dilo.
 7. **Revisa `.dockerignore`** (`templates/dockerignore`): sin él, cualquier archivo
    tocado invalida el `COPY` y tira el cache de capas.
@@ -241,6 +251,84 @@ crashea, pero no puede publicar y las métricas no aparecen. Y si la función no
 necesita Insights (un cron que corre en milisegundos, p. ej.), lo más sano es
 borrar la etapa entera: es ~5 MB de binario y un proceso extra por cold start.
 
+## Next.js
+
+Plantillas: `templates/Dockerfile.nextjs` y `templates/dockerignore.nextjs`.
+Requiere `output: "standalone"` en `next.config.ts`: Next emite
+`.next/standalone` con un `server.js` mínimo y solo los `node_modules` trazados,
+así la imagen no carga un `pnpm install` completo (~250 MB en vez de >1 GB).
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM node:24-alpine AS builder   # pnpm install + next build
+FROM node:24-alpine AS sharp                               # sharp de la arch destino
+FROM node:24-alpine                                        # standalone + static + public
+COPY --from=sharp /sharp/node_modules ./node_modules
+USER node
+CMD ["node", "server.js"]
+```
+
+- **El builder puede correr en `$BUILDPLATFORM`**: la salida de `next build` es
+  JavaScript, no depende de la arquitectura. Es el equivalente al cross-compile
+  de Go, y es lo que evita emular `next build` con QEMU (minutos → segundos).
+- **La excepción es `sharp`** (lo usa `next/image`): trae binarios nativos por
+  arquitectura. El que traza Next desde un builder nativo es el de la máquina que
+  construye, así que una imagen arm64 hecha en un runner amd64 arrancaría con el
+  binario equivocado y `next/image` fallaría en runtime. Por eso hay una etapa
+  `sharp` en la plataforma destino que instala **la misma versión** del lockfile y
+  se copia encima. Es un `RUN` del target: en multi-arch necesita QEMU, pero solo
+  descarga un binario precompilado. Si el proyecto tiene `images.unoptimized: true`
+  y no usa sharp, borra esa etapa.
+- **Con pnpm, `sharp` no está en `node_modules/sharp`**: es dependencia de `next`,
+  no directa, y pnpm la deja en `node_modules/.pnpm/node_modules/sharp`. De ahí
+  lee la plantilla la versión.
+- **Usuario sin privilegios gratis**: la imagen oficial de Node ya trae `node`
+  (uid 1000). `COPY --chown=node:node` + `USER node`, sin `adduser`, sin `RUN` en
+  la etapa final.
+- **Zona horaria sin `tzdata`**: `ENV TZ=America/Santiago` basta, porque Node
+  resuelve zonas con su ICU embebido (`Date`, `Intl`). Solo `date` del sistema
+  seguiría en UTC. Evita el `apk add tzdata` en la final: sería un `RUN` del target.
+- **`HOSTNAME=0.0.0.0` y `PORT=3000`**: `server.js` escucha en `$HOSTNAME`, y Docker
+  lo rellena con el id del contenedor. Sin fijarlo a `0.0.0.0` el server no
+  responde en `localhost` y los health checks del contenedor fallan.
+- **Auth.js detrás de un proxy/ALB**: `AUTH_TRUST_HOST=true` en la imagen y
+  `AUTH_URL=https://dominio` en el despliegue. Sin `AUTH_URL`, los redirects de
+  login salen con el host interno (`0.0.0.0:3000`).
+- **`NEXT_PUBLIC_*` se resuelven en build**, no en runtime: Next las incrusta en
+  el JS del cliente. Entran como `ARG` del build (y por tanto son públicas por
+  definición). Todo lo demás es runtime y va por el entorno del despliegue. El
+  anti-patrón a corregir si aparece: un workflow que baja Secrets Manager a un
+  `.env.production` y lo copia en la imagen — hornea todos los secretos en una
+  capa legible por cualquiera con acceso al registry.
+- **Imagen base desde ECR Public** (`public.ecr.aws/docker/library/node`): mismo
+  contenido que Docker Hub sin su rate limit en los runners compartidos.
+- Nada de `libc6-compat` ni `--shamefully-hoist` por costumbre: sharp publica
+  binarios `linuxmusl` y el standalone de Next funciona con el layout de pnpm.
+
+## ECS / Fargate
+
+Plantilla: `templates/ecs-deploy.yml`. Mismas reglas que la Lambda en lo que
+comparten: **una arquitectura** (la del `runtimePlatform` de la task
+definition), **deploy por SHA** y el tag de rama solo como alias.
+
+- **Un workflow, no uno por rama.** `environment: ${{ github.ref_name }}` y las
+  variables (`ECS_CLUSTER`, `ECS_SERVICE`, `ECS_TASK_DEFINITION`,
+  `CONTAINER_NAME`, `ECR_REPOSITORY`, `AWS_REGION`) en cada GitHub Environment.
+  Dos archivos copiados (`development-deploy.yml`, `production-deploy.yml`)
+  terminan divergiendo en detalles que nadie revisa.
+- **Los secretos van en la task definition** (`secrets` → `valueFrom` de Secrets
+  Manager), no en el build. El workflow solo cambia la imagen: baja la task
+  definition vigente, `amazon-ecs-render-task-definition` reemplaza la imagen y
+  `amazon-ecs-deploy-task-definition` con `wait-for-service-stability: true`.
+- **Cache `gha` con `scope` por rama**: sin scope, development y production se
+  pisan el cache en cada push.
+- **QEMU solo si `ARCH` no es la del runner.** Con `ARCH: amd64` en un runner
+  amd64 no se emula nada; el paso queda con `if:` para cuando migres a Graviton.
+- **`amazon-ecr-login` ya hace el `docker login`**: no repitas
+  `aws ecr get-login-password | docker login`.
+- Migrar a arm64 son dos cambios que van juntos: `ARCH` en el workflow y
+  `runtimePlatform.cpuArchitecture: ARM64` en la task definition. Solo uno de
+  los dos = tareas que no arrancan (`exec format error`).
+
 ## Cache en GitHub Actions — la parte que engaña
 
 `cache-from/to: type=gha` cachea **capas**, no los `--mount=type=cache`. En un
@@ -268,7 +356,7 @@ Mismo esquema, cambiando qué se cachea:
 | Stack  | Manifiestos primero                           | Cache mounts                             |
 | ------ | --------------------------------------------- | ---------------------------------------- |
 | Go     | `go.mod go.sum`                               | `/go/pkg/mod`, `/root/.cache/go-build`   |
-| Node   | `package.json package-lock.json`              | `/root/.npm` (o `/pnpm/store`)           |
+| Node   | `package.json package-lock.json`              | `/root/.npm` (o `/pnpm/store`); Next.js: ver *Next.js* |
 | Python | `pyproject.toml uv.lock` / `requirements.txt` | `/root/.cache/pip` (o `/root/.cache/uv`) |
 | Rust   | `Cargo.toml Cargo.lock`                       | `/usr/local/cargo/registry`, `target/`   |
 
@@ -287,6 +375,23 @@ docker image inspect <img>:arm --format '{{.Architecture}}'    # -> arm64
 docker run --rm <img>:test <cmd de health o --version>
 docker run --rm --entrypoint sh <img>:test -c 'id'             # NO debe decir uid=0(root)
 ```
+
+Para Next.js:
+
+```bash
+docker build -t <img>:test .
+echo "// probe" >> app/page.tsx && time docker build -t <img>:test .  # incremental
+# (quita la línea del probe editando el archivo, no con `git checkout`: puede
+#  borrar cambios sin commitear del usuario)
+docker build --platform linux/amd64 -t <img>:amd64 .     # la arch del despliegue
+docker run --rm --entrypoint node <img>:amd64 \
+  -e 'require("sharp"); console.log(process.arch, Intl.DateTimeFormat().resolvedOptions().timeZone)'
+docker run --rm --env-file .env -p 3000:3000 <img>:test
+curl -s -o /dev/null -w '%{http_code}\n' 'http://localhost:3000/_next/image?url=%2F<img-publica>&w=64&q=75'
+```
+
+`touch` no sirve para medir el incremental: BuildKit compara contenido, no mtime,
+y el `COPY . .` sale de cache.
 
 Para una Lambda:
 

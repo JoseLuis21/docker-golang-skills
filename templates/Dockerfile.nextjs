@@ -1,0 +1,86 @@
+# syntax=docker/dockerfile:1.7
+# Copiar a Dockerfile en la raíz de un proyecto Next.js (App Router, pnpm).
+# Requiere `output: "standalone"` en next.config.ts.
+#
+# Build en tres etapas para <project> (Next.js standalone).
+# Sirve para: docker-compose (local y prod), VPS y GitHub Actions.
+#
+# --platform=$BUILDPLATFORM: `pnpm install` y `next build` corren NATIVOS (arm64
+# en un Mac M-series, amd64 en el runner). La salida de Next es JavaScript, que
+# no depende de la arquitectura; lo único nativo es `sharp` (next/image), y ese
+# se instala aparte para la arquitectura destino en la etapa `sharp`.
+ARG NODE_VERSION=24
+ARG PNPM_VERSION=9.15.3
+# Mirror de Docker Hub en ECR Public: sin rate limit de Docker Hub en los runners.
+ARG NODE_IMAGE=public.ecr.aws/docker/library/node
+
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE}:${NODE_VERSION}-alpine AS builder
+ARG PNPM_VERSION
+
+WORKDIR /src
+
+ENV PNPM_HOME=/pnpm \
+    NEXT_TELEMETRY_DISABLED=1
+RUN npm install -g pnpm@${PNPM_VERSION}
+
+# Los manifiestos van antes que el código: mientras package.json y el lockfile
+# no cambien, esta capa se reutiliza aunque cambie todo lo demás.
+COPY package.json pnpm-lock.yaml ./
+RUN --mount=type=cache,id=<project>-pnpm,target=/pnpm/store,sharing=locked \
+    pnpm config set store-dir /pnpm/store \
+    && pnpm install --frozen-lockfile
+
+COPY . .
+
+# Cache de compilación de Next: un cambio incremental no recompila todo.
+RUN --mount=type=cache,id=<project>-next,target=/src/.next/cache \
+    pnpm build
+
+# sharp trae binarios nativos por arquitectura: se instala en la plataforma
+# destino (sin --platform). Es un RUN del target, así que en multi-arch necesita
+# QEMU, pero solo descarga un binario precompilado: segundos, no minutos.
+FROM ${NODE_IMAGE}:${NODE_VERSION}-alpine AS sharp
+ARG TARGETARCH
+WORKDIR /sharp
+# sharp es dependencia de next (no directa), pnpm la deja en .pnpm/node_modules.
+COPY --from=builder /src/node_modules/.pnpm/node_modules/sharp/package.json /tmp/sharp.json
+RUN --mount=type=cache,id=<project>-npm-${TARGETARCH},target=/root/.npm \
+    npm install --no-save --no-package-lock --omit=dev \
+      "sharp@$(node -p "require('/tmp/sharp.json').version")"
+
+# Sin --platform: hereda $TARGETPLATFORM y produce la imagen de la arquitectura
+# pedida.
+FROM ${NODE_IMAGE}:${NODE_VERSION}-alpine
+
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0 \
+    AUTH_TRUST_HOST=true \
+    TZ=America/Santiago
+
+# TZ sin `apk add tzdata`: Node resuelve la zona horaria con su ICU embebido, así
+# que Date e Intl ya salen en hora de Chile. Solo `date` del sistema seguiría en
+# UTC. Evitar ese RUN mantiene la etapa final sin comandos del target.
+
+# La imagen oficial de Node ya trae el usuario sin privilegios `node`: no hace
+# falta adduser. Los COPY con --chown no ejecutan nada del target.
+COPY --from=builder --chown=node:node /src/public ./public
+COPY --from=builder --chown=node:node /src/.next/standalone ./
+COPY --from=builder --chown=node:node /src/.next/static ./.next/static
+# sharp de la arquitectura destino. Se resuelve desde /app/node_modules y
+# reemplaza al que Next haya trazado para la arquitectura del builder.
+COPY --from=sharp --chown=node:node /sharp/node_modules ./node_modules
+
+# Nada de `COPY .env`: sería un secreto horneado en la imagen y rompería el build
+# en CI, donde ese archivo no existe. Los secretos de runtime entran por
+# `env_file:` en compose o por la task definition en ECS. Las NEXT_PUBLIC_* sí
+# son de build (Next las incrusta en el JS del cliente): pásalas como ARG, nunca
+# un secreto por esa vía.
+USER node
+
+EXPOSE 3000
+
+CMD ["node", "server.js"]

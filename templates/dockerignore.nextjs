@@ -1,0 +1,23 @@
+# Copiar a .dockerignore en la raíz de un proyecto Next.js.
+# Todo lo que entre al contexto y cambie seguido invalida los COPY y tira el
+# cache de capas; además .env aquí evita que un secreto llegue a la imagen.
+.git
+.gitignore
+.github
+.env
+.env.*
+!.env.example
+node_modules
+.next
+out
+build
+coverage
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+Dockerfile
+.dockerignore
+docs
+README.md
+AGENTS.md
+CLAUDE.md
