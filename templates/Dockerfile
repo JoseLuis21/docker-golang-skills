@@ -7,7 +7,10 @@
 # --platform=$BUILDPLATFORM: el builder corre NATIVO (arm64 en un Mac M-series,
 # amd64 en un runner) y Go cross-compila hacia $TARGETARCH. Sin esto, buildx
 # emularía el builder con QEMU y el build se volvería lentísimo.
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+# Bases desde el espejo de Docker Hub en ECR Public: mismo contenido, sin el
+# 429 Too Many Requests de Docker Hub en los runners compartidos. En CI hace
+# falta además el login a ECR Public (ver ecs-deploy.yml).
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.25-alpine AS builder
 
 WORKDIR /src
 
@@ -37,7 +40,7 @@ RUN --mount=type=cache,id=<project>-gomod,target=/go/pkg/mod,sharing=locked \
 # Sin --platform: esta etapa hereda $TARGETPLATFORM y produce la imagen de la
 # arquitectura pedida. Solo fija --platform=linux/amd64 aquí si quieres forzar
 # una imagen amd64 desde un Mac ARM (p. ej. el servidor de prod es Intel).
-FROM alpine:3.22
+FROM public.ecr.aws/docker/library/alpine:3.22
 
 WORKDIR /app
 

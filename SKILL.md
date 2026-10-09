@@ -89,6 +89,22 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
   consigue ejecutar algo dentro del contenedor. Si un repo no lo tiene, añádelo.
   Excepción: la Lambda, donde el runtime ya decide bajo qué usuario corre.
 
+- **Ninguna imagen base desde Docker Hub.** Un `FROM` sin registry (`golang:`,
+  `alpine:`, `node:`) baja de Docker Hub, cuya cuota anónima es por IP: en los
+  runners compartidos de GitHub el build falla al azar con `429 Too Many Requests`
+  en `load metadata for docker.io/library/...`, antes de compilar nada. Las
+  imágenes oficiales están espejadas en ECR Public con el mismo contenido y tag:
+  `golang:1.25-alpine` → `public.ecr.aws/docker/library/golang:1.25-alpine`. Todas
+  las plantillas ya lo usan.
+- **Con bases en `public.ecr.aws`, el workflow hace login a ECR Public.** Sin
+  login el pull sigue siendo anónimo y falla igual (`429 ... Data limit
+  exceeded`). Es un `amazon-ecr-login@v2` con `registry-type: public` y
+  `AWS_REGION: us-east-1` en su `env:`, tras el login al ECR privado; ya está en
+  `ecs-deploy.yml` y `lambda-deploy.yml`. El usuario IAM del workflow necesita
+  `ecr-public:GetAuthorizationToken` y `sts:GetServiceBearerToken`: verifícalo
+  con `aws iam simulate-principal-policy` antes de mergear, o el deploy pasa de
+  fallar a veces a fallar siempre (detalle en `JoseLuis21/github-actions-skills`).
+
 ## Usuario sin privilegios y puertos bajos
 
 El `USER app` choca con una cosa: **un proceso sin privilegios no puede escuchar
@@ -120,7 +136,7 @@ El `setcap` va **antes** del `USER`, porque necesita privilegios para aplicarse.
 ## Plataforma / ARM
 
 ```dockerfile
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.25-alpine AS builder
 ARG TARGETOS TARGETARCH
 RUN ... GOOS=$TARGETOS GOARCH=$TARGETARCH go build ...
 ```
@@ -157,7 +173,7 @@ reglas propias. Plantillas: `templates/Dockerfile.lambda` y
 `templates/lambda-deploy.yml`.
 
 ```dockerfile
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.25-alpine AS builder
 ARG TARGETOS TARGETARCH
 RUN ... GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/bootstrap ./cmd/<lambda>
 
@@ -259,9 +275,10 @@ Requiere `output: "standalone"` en `next.config.ts`: Next emite
 así la imagen no carga un `pnpm install` completo (~250 MB en vez de >1 GB).
 
 ```dockerfile
-FROM --platform=$BUILDPLATFORM node:24-alpine AS builder   # pnpm install + next build
-FROM node:24-alpine AS sharp                               # sharp de la arch destino
-FROM node:24-alpine                                        # standalone + static + public
+ARG NODE_IMAGE=public.ecr.aws/docker/library/node
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE}:24-alpine AS builder   # pnpm install + next build
+FROM ${NODE_IMAGE}:24-alpine AS sharp                               # sharp de la arch destino
+FROM ${NODE_IMAGE}:24-alpine                                        # standalone + static + public
 COPY --from=sharp /sharp/node_modules ./node_modules
 USER node
 CMD ["node", "server.js"]
@@ -299,8 +316,8 @@ CMD ["node", "server.js"]
   anti-patrón a corregir si aparece: un workflow que baja Secrets Manager a un
   `.env.production` y lo copia en la imagen — hornea todos los secretos en una
   capa legible por cualquiera con acceso al registry.
-- **Imagen base desde ECR Public** (`public.ecr.aws/docker/library/node`): mismo
-  contenido que Docker Hub sin su rate limit en los runners compartidos.
+- **Imagen base desde ECR Public** (`public.ecr.aws/docker/library/node`): ver
+  *Reglas que no se negocian*; en CI va con el login a ECR Public.
 - Nada de `libc6-compat` ni `--shamefully-hoist` por costumbre: sharp publica
   binarios `linuxmusl` y el standalone de Next funciona con el layout de pnpm.
 

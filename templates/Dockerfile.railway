@@ -12,7 +12,8 @@
 # amd64 y no hay garantía de que su builder resuelva esas variables. Si algún día
 # despliegas en runners ARM, cambia GOARCH aquí a mano.
 
-FROM golang:1.25-alpine AS builder
+# Espejo de Docker Hub en ECR Public, igual que el Dockerfile principal.
+FROM public.ecr.aws/docker/library/golang:1.25-alpine AS builder
 
 WORKDIR /src
 
@@ -27,7 +28,7 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -ldflags="-s -w" -o /out/api ./cmd/api
 
-FROM alpine:3.22
+FROM public.ecr.aws/docker/library/alpine:3.22
 
 WORKDIR /app
 
