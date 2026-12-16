@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7
-#
 # Build en dos etapas para <project>.
 # Sirve para: docker-compose (local y prod), VPS y GitHub Actions.
 # Para Railway se usa Dockerfile.railway (su builder no soporta cache mounts).

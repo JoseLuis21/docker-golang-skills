@@ -96,6 +96,19 @@ Las plantillas están en `templates/` de esta skill. Cópialas y sustituye
   imágenes oficiales están espejadas en ECR Public con el mismo contenido y tag:
   `golang:1.25-alpine` → `public.ecr.aws/docker/library/golang:1.25-alpine`. Todas
   las plantillas ya lo usan.
+- **Buildx y QEMU tampoco bajan de Docker Hub.** `setup-buildx-action` arranca
+  `moby/buildkit` y `setup-qemu-action` arranca `tonistiigi/binfmt`, y los dos los
+  sacan de Docker Hub por defecto aunque ningún `FROM` lo haga: el deploy muere en
+  `Set up Docker Buildx` con `failed to fetch oauth token` o `authentication
+  required`. Usa los espejos `public.ecr.aws/vend/moby/buildkit:buildx-stable-1`
+  (`driver-opts: image=...` en buildx) y `public.ecr.aws/vend/tonistiigi/binfmt:latest`
+  (`image:` en QEMU), con los dos pasos después del login a ECR Public. Ya está en
+  `docker.yml`, `ecs-deploy.yml` y `lambda-deploy.yml`.
+- **Sin `# syntax=docker/dockerfile:...` en la primera línea.** Esa directiva hace
+  que BuildKit baje su frontend (`docker/dockerfile`) de Docker Hub, y no tiene
+  espejo en ECR Public: falla en el runner con `401 ... auth.docker.io ...
+  repository:docker/dockerfile:pull`. El frontend integrado de BuildKit ya trae
+  cache mounts, `--platform=$BUILDPLATFORM` y heredocs; las plantillas no la usan.
 - **Con bases en `public.ecr.aws`, el workflow hace login a ECR Public.** Sin
   login el pull sigue siendo anónimo y falla igual (`429 ... Data limit
   exceeded`). Es un `amazon-ecr-login@v2` con `registry-type: public` y

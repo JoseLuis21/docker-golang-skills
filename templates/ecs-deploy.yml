@@ -52,14 +52,6 @@ jobs:
           message: Starting deploy <project> (${{ github.ref_name }})
         if: always()
 
-      # La etapa `sharp` del Dockerfile es un RUN de la arquitectura destino: solo
-      # si el destino no es el del runner (amd64) hace falta emular.
-      - uses: docker/setup-qemu-action@v3
-        if: env.ARCH != 'amd64'
-        with:
-          platforms: linux/${{ env.ARCH }}
-      - uses: docker/setup-buildx-action@v3
-
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY }}
@@ -82,6 +74,21 @@ jobs:
           registry-type: public
         env:
           AWS_REGION: us-east-1
+
+      # Buildx y QEMU bajan su propia imagen (moby/buildkit, tonistiigi/binfmt) y por
+      # defecto la sacan de Docker Hub: falla al azar en los runners (429, "failed to
+      # fetch oauth token", "authentication required"). Van despues del login a ECR
+      # Public y toman el espejo de public.ecr.aws/vend.
+      # La etapa `sharp` del Dockerfile es un RUN de la arquitectura destino: solo
+      # si el destino no es el del runner (amd64) hace falta emular.
+      - uses: docker/setup-qemu-action@v3
+        if: env.ARCH != 'amd64'
+        with:
+          image: public.ecr.aws/vend/tonistiigi/binfmt:latest
+          platforms: linux/${{ env.ARCH }}
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=public.ecr.aws/vend/moby/buildkit:buildx-stable-1
 
       - name: Build & push
         id: build-image

@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Copiar a Dockerfile en la raíz de un proyecto Next.js (App Router, pnpm).
 # Requiere `output: "standalone"` en next.config.ts.
 #

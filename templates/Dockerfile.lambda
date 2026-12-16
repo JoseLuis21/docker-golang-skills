@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7
-#
 # Imagen de contenedor para AWS Lambda (runtime `provided`, Go) de <project>.
 # Diferencias con el Dockerfile de servicio: la imagen final es la base de
 # Lambda (no alpine), el binario se llama `bootstrap`, no hay EXPOSE ni CMD, y
